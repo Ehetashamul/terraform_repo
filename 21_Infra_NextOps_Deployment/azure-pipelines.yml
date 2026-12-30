@@ -1,0 +1,287 @@
+trigger: none
+pr: none
+
+parameters:
+  - name: environment
+    displayName: Environment to deploy
+    type: string
+    default: dev
+    values:
+      - dev
+      - qa
+      - prod
+  - name: runCheckov
+    displayName: Run Checkov
+    type: boolean
+    default: true
+  - name: runKics
+    displayName: Run KICS
+    type: boolean
+    default: true
+  - name: runTrivy
+    displayName: Run Trivy
+    type: boolean
+    default: true
+  - name: runTflint
+    displayName: Run TFLint
+    type: boolean
+    default: true
+
+pool:
+  vmImage: ubuntu-latest
+
+variables:
+  kicsVersion: "v2.2.3"
+  trivyVersion: "0.77.0"
+  tflintVersion: "v0.55.0"
+  securityFailed: "false"
+
+stages:
+  - stage: IaCScan
+    displayName: IaC security and lint
+    jobs:
+      - job: SecurityChecks
+        displayName: Run security tools
+        steps:
+          - checkout: self
+            clean: true
+
+          - bash: |
+              set -euo pipefail
+
+              venv="$(Agent.TempDirectory)/checkov-venv"
+              python3 -m venv "$venv"
+              "$venv/bin/pip" install --disable-pip-version-check checkov
+
+              failed=0
+              if ! "$venv/bin/checkov" --directory "$(Build.SourcesDirectory)/modules" --framework terraform; then
+                failed=1
+              fi
+              if ! "$venv/bin/checkov" --directory "$(Build.SourcesDirectory)/environments/${{ parameters.environment }}" --framework terraform; then
+                failed=1
+              fi
+              if [ "$failed" -ne 0 ]; then
+                echo "##vso[task.setvariable variable=securityFailed]true"
+              fi
+            condition: and(succeeded(), eq(${{ parameters.runCheckov }}, true))
+            displayName: Checkov IaC scan
+
+          - bash: |
+              set -euo pipefail
+
+              source_dir="$(Build.SourcesDirectory)"
+              results_dir="$(Agent.TempDirectory)/kics-results"
+              mkdir -p "$results_dir/modules" "$results_dir/environment"
+
+              failed=0
+              if ! docker run --rm \
+                -v "${source_dir}/modules:/src:ro" \
+                -v "${results_dir}/modules:/out" \
+                "checkmarx/kics:$(kicsVersion)" scan -p /src -o /out; then
+                failed=1
+              fi
+              if ! docker run --rm \
+                -v "${source_dir}/environments/${{ parameters.environment }}:/src:ro" \
+                -v "${results_dir}/environment:/out" \
+                "checkmarx/kics:$(kicsVersion)" scan -p /src -o /out; then
+                failed=1
+              fi
+              if [ "$failed" -ne 0 ]; then
+                echo "##vso[task.setvariable variable=securityFailed]true"
+              fi
+            condition: and(succeeded(), eq(${{ parameters.runKics }}, true))
+            displayName: KICS IaC scan
+
+          - bash: |
+              set -euo pipefail
+
+              source_dir="$(Build.SourcesDirectory)"
+              cache_dir="$(Agent.TempDirectory)/trivy-cache"
+              mkdir -p "$cache_dir"
+
+              failed=0
+              if ! docker run --rm \
+                -v "${source_dir}/modules:/src:ro" \
+                -v "${cache_dir}:/root/.cache/" \
+                "aquasec/trivy:$(trivyVersion)" config --severity HIGH,CRITICAL --exit-code 1 /src; then
+                failed=1
+              fi
+              if ! docker run --rm \
+                -v "${source_dir}/environments/${{ parameters.environment }}:/src:ro" \
+                -v "${cache_dir}:/root/.cache/" \
+                "aquasec/trivy:$(trivyVersion)" config --severity HIGH,CRITICAL --exit-code 1 /src; then
+                failed=1
+              fi
+              if [ "$failed" -ne 0 ]; then
+                echo "##vso[task.setvariable variable=securityFailed]true"
+              fi
+            condition: and(succeeded(), eq(${{ parameters.runTrivy }}, true))
+            displayName: Trivy IaC scan (tfsec successor)
+
+          - bash: |
+              set -euo pipefail
+
+              version="$(tflintVersion)"
+              archive="tflint_linux_amd64.zip"
+              download_dir="$(Agent.TempDirectory)/tflint"
+              mkdir -p "$download_dir"
+              curl -fsSLo "${download_dir}/${archive}" \
+                "https://github.com/terraform-linters/tflint/releases/download/${version}/${archive}"
+              unzip -oq "${download_dir}/${archive}" -d "$download_dir"
+              sudo install "${download_dir}/tflint" /usr/local/bin/tflint
+
+              failed=0
+              for directory in "$(Build.SourcesDirectory)"/modules/* \
+                "$(Build.SourcesDirectory)/environments/${{ parameters.environment }}"; do
+                if ! tflint --chdir="$directory" --no-color; then
+                  failed=1
+                fi
+              done
+              if [ "$failed" -ne 0 ]; then
+                echo "##vso[task.setvariable variable=securityFailed]true"
+              fi
+            condition: and(succeeded(), eq(${{ parameters.runTflint }}, true))
+            displayName: TFLint
+
+          - bash: |
+              if [ "$(securityFailed)" = "true" ]; then
+                echo "Lint or IaC security checks failed; deployment is blocked."
+                exit 1
+              fi
+            displayName: Gate deployment on scan results
+
+  - stage: TerraformInit
+    displayName: Terraform init
+    dependsOn: IaCScan
+    condition: succeeded()
+    jobs:
+      - job: Init
+        displayName: Initialize selected environment
+        steps:
+          - checkout: self
+            clean: true
+
+          - task: TerraformInstaller@1
+            displayName: Install Terraform with the Terraform extension
+            inputs:
+              terraformVersion: "1.15.7"
+
+          - task: TerraformTaskV4@4
+            displayName: Terraform init
+            inputs:
+              provider: azurerm
+              command: init
+              workingDirectory: $(Build.SourcesDirectory)/environments/${{ parameters.environment }}
+              backendServiceArm: "VistaraTechnologies/NextOps"
+              backendAzureRmResourceGroupName: rg-devopsinsiders
+              backendAzureRmStorageAccountName: distore758432
+              backendAzureRmContainerName: ${{ parameters.environment }}-tfstate
+              backendAzureRmKey: terraform.tfstate
+
+  - stage: TerraformPlan
+    displayName: Terraform plan
+    dependsOn: TerraformInit
+    condition: succeeded()
+    jobs:
+      - job: Plan
+        displayName: Plan selected environment
+        steps:
+          - checkout: self
+            clean: true
+
+          - task: TerraformInstaller@1
+            displayName: Install Terraform with the Terraform extension
+            inputs:
+              terraformVersion: "1.15.7"
+
+          - task: TerraformTaskV4@4
+            displayName: Terraform init
+            inputs:
+              provider: azurerm
+              command: init
+              workingDirectory: $(Build.SourcesDirectory)/environments/${{ parameters.environment }}
+              backendServiceArm: "VistaraTechnologies/NextOps"
+              backendAzureRmResourceGroupName: rg-devopsinsiders
+              backendAzureRmStorageAccountName: distore758432
+              backendAzureRmContainerName: ${{ parameters.environment }}-tfstate
+              backendAzureRmKey: terraform.tfstate
+
+          - task: TerraformTaskV4@4
+            displayName: Terraform validate
+            inputs:
+              provider: azurerm
+              command: validate
+              workingDirectory: $(Build.SourcesDirectory)/environments/${{ parameters.environment }}
+
+          - task: TerraformTaskV4@4
+            displayName: Terraform plan
+            inputs:
+              provider: azurerm
+              command: plan
+              workingDirectory: $(Build.SourcesDirectory)/environments/${{ parameters.environment }}
+              environmentServiceNameAzureRM: "VistaraTechnologies/NextOps"
+              commandOptions: "-input=false -out=$(Pipeline.Workspace)/tfplan"
+
+          - task: PublishPipelineArtifact@1
+            displayName: Publish Terraform plan
+            inputs:
+              targetPath: $(Pipeline.Workspace)/tfplan
+              artifact: terraform-plan
+
+  - stage: TerraformApply
+    displayName: Terraform apply
+    dependsOn: TerraformPlan
+    condition: succeeded()
+    jobs:
+      - job: ManualApproval
+        displayName: Approve deployment
+        pool: server
+        timeoutInMinutes: 1440
+        steps:
+          - task: ManualValidation@0
+            displayName: Approve Terraform apply
+            timeoutInMinutes: 1440
+            inputs:
+              notifyUsers: ""
+              instructions: "Review the selected environment and Terraform plan before approving the apply stage."
+              onTimeout: reject
+
+      - job: Apply
+        displayName: Apply selected environment
+        dependsOn: ManualApproval
+        condition: succeeded()
+        steps:
+          - checkout: self
+            clean: true
+
+          - task: DownloadPipelineArtifact@2
+            displayName: Download Terraform plan
+            inputs:
+              artifact: terraform-plan
+              path: $(Pipeline.Workspace)/terraform-plan
+
+          - task: TerraformInstaller@1
+            displayName: Install Terraform with the Terraform extension
+            inputs:
+              terraformVersion: "1.15.7"
+
+          - task: TerraformTaskV4@4
+            displayName: Terraform init
+            inputs:
+              provider: azurerm
+              command: init
+              workingDirectory: $(Build.SourcesDirectory)/environments/${{ parameters.environment }}
+              backendServiceArm: "VistaraTechnologies/NextOps"
+              backendAzureRmResourceGroupName: rg-devopsinsiders
+              backendAzureRmStorageAccountName: distore758432
+              backendAzureRmContainerName: ${{ parameters.environment }}-tfstate
+              backendAzureRmKey: terraform.tfstate
+
+          - task: TerraformTaskV4@4
+            displayName: Terraform apply saved plan
+            inputs:
+              provider: azurerm
+              command: apply
+              workingDirectory: $(Build.SourcesDirectory)/environments/${{ parameters.environment }}
+              environmentServiceNameAzureRM: "VistaraTechnologies/NextOps"
+              commandOptions: "-input=false -auto-approve $(Pipeline.Workspace)/terraform-plan/tfplan"
